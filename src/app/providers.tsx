@@ -6,6 +6,11 @@ import { useState } from "react";
 import { Toaster, toast } from "sonner";
 
 function getErrorMessage(error: unknown): string {
+  // En producción Next reemplaza el mensaje de los errores del servidor por un
+  // texto técnico en inglés y les agrega `digest`: no es para mostrarlo.
+  if (error instanceof Error && "digest" in error) {
+    return "Ocurrió un error inesperado. Probá de nuevo.";
+  }
   if (error instanceof Error && error.message) return error.message;
   return "Ocurrió un error inesperado.";
 }

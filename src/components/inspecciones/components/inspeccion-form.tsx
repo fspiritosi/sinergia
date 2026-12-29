@@ -143,6 +143,9 @@ export function InspeccionForm({ inspeccionId }: Props) {
   } = useQuery({
     queryKey: ["inspeccion", inspeccionId],
     queryFn: () => getInspeccionById(inspeccionId),
+    // El formulario se inicializa una sola vez con estos datos: reabrirlo con una
+    // copia en caché mostraba fotos ya borradas y respuestas viejas.
+    gcTime: 0,
   });
 
   // Initialize fecha de inspección y estado de firma desde el servidor (una vez)
