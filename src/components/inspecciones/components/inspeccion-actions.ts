@@ -1,5 +1,6 @@
 "use server";
 
+import { z } from "zod";
 import prisma from "@/lib/db";
 import { revalidatePath } from "next/cache";
 import { requirePermission } from "@/lib/rbac/require";
@@ -189,19 +190,25 @@ export async function finalizarInspeccion(formularioId: string) {
 const MAX_IMAGENES_POR_RESPUESTA = 3;
 const MAX_FILE_SIZE_MB = 15;
 
+const uuidSchema = z.string().uuid();
+
 export async function uploadImagenRespuesta(formData: FormData) {
   const formularioId = formData.get("formularioId") as string;
   const preguntaId = formData.get("preguntaId") as string;
   const file = formData.get("file") as File | null;
+  const imagenId = uuidSchema.safeParse(formData.get("imagenId"));
 
-  if (!formularioId || !preguntaId || !file) {
+  if (!formularioId || !preguntaId || !file || !imagenId.success) {
     throw new Error("Faltan datos para subir la imagen");
   }
 
   const ctx = await assertPuedeEditarInspeccion(formularioId);
 
   if (file.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
-    throw new Error(`La imagen supera el tamaño máximo de ${MAX_FILE_SIZE_MB} MB`);
+    return {
+      success: false as const,
+      error: `La imagen supera el tamaño máximo de ${MAX_FILE_SIZE_MB} MB`,
+    };
   }
 
   try {
@@ -219,18 +226,30 @@ export async function uploadImagenRespuesta(formData: FormData) {
       include: { imagenes: true },
     });
 
-    if (respuesta.imagenes.length >= MAX_IMAGENES_POR_RESPUESTA) {
-      throw new Error(`Máximo ${MAX_IMAGENES_POR_RESPUESTA} imágenes por respuesta`);
+    // Reintento de una subida que ya se había guardado: no se guarda de nuevo.
+    const yaGuardada = respuesta.imagenes.find((img) => img.id === imagenId.data);
+    if (yaGuardada) {
+      return { success: true as const, id: yaGuardada.id, r2Key: yaGuardada.r2Key };
     }
 
-    const orden = respuesta.imagenes.length + 1;
+    if (respuesta.imagenes.length >= MAX_IMAGENES_POR_RESPUESTA) {
+      return {
+        success: false as const,
+        error: `Esta pregunta ya tiene ${MAX_IMAGENES_POR_RESPUESTA} fotos. Eliminá una para subir otra.`,
+      };
+    }
+
+    const orden = Math.max(0, ...respuesta.imagenes.map((img) => img.orden)) + 1;
     const ext = file.name.split(".").pop() ?? "jpg";
-    const key = `inspecciones/${formularioId}/${preguntaId}/${orden}.${ext}`;
+    // La key lleva el id de la imagen: numerarla por posición hacía que, tras
+    // borrar una foto, la siguiente pisara el archivo de otra.
+    const key = `inspecciones/${formularioId}/${preguntaId}/${imagenId.data}.${ext}`;
 
     await uploadFileToR2(file, key);
 
     const imagen = await prisma.inspeccionRespuestaImagen.create({
       data: {
+        id: imagenId.data,
         respuestaId: respuesta.id,
         r2Key: key,
         orden,
@@ -239,7 +258,7 @@ export async function uploadImagenRespuesta(formData: FormData) {
 
     await registrarEdicionFinalizada(formularioId, ctx);
 
-    return { success: true, id: imagen.id, r2Key: key };
+    return { success: true as const, id: imagen.id, r2Key: key };
   } catch (error) {
     dbLogger.error({ error, formularioId, preguntaId }, "Error al subir imagen");
     throw error;
@@ -247,22 +266,31 @@ export async function uploadImagenRespuesta(formData: FormData) {
 }
 
 export async function deleteImagenRespuesta(imagenId: string) {
+  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+
   const imagen = await prisma.inspeccionRespuestaImagen.findUnique({
     where: { id: imagenId },
     include: { respuesta: { select: { formularioId: true } } },
   });
 
-  if (!imagen) throw new Error("Imagen no encontrada");
+  // Ya la borró otra pestaña u otro usuario: el resultado es el buscado.
+  if (!imagen) return { success: true };
 
   const formularioId = imagen.respuesta.formularioId;
   const ctx = await assertPuedeEditarInspeccion(formularioId);
 
   try {
-    await deleteFileFromR2(imagen.r2Key);
+    await prisma.inspeccionRespuestaImagen.deleteMany({ where: { id: imagenId } });
 
-    await prisma.inspeccionRespuestaImagen.delete({
-      where: { id: imagenId },
+    // Hay fotos viejas que comparten archivo: se borra recién con la última.
+    const enUso = await prisma.inspeccionRespuestaImagen.count({
+      where: { r2Key: imagen.r2Key },
     });
+    if (enUso === 0) {
+      await deleteFileFromR2(imagen.r2Key).catch((error) => {
+        dbLogger.warn({ error, r2Key: imagen.r2Key }, "No se pudo borrar el archivo de la imagen");
+      });
+    }
 
     await registrarEdicionFinalizada(formularioId, ctx);
 
