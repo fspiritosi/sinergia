@@ -23,6 +23,21 @@ RUN apk add --no-cache libc6-compat openssl
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
+# ---------------------------------------------------------------------------
+# Variables de entorno: dónde va cada una en Dokploy
+#
+#   BUILD ARGS (acá abajo, se hornean en el bundle durante el build):
+#     todas las NEXT_PUBLIC_*
+#
+#   ENVIRONMENT (se leen en runtime, NO hace falta declararlas acá):
+#     DATABASE_URL, CLOUDFLARE_*,
+#     BETTER_AUTH_SECRET, BETTER_AUTH_URL,
+#     SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS, SMTP_FROM
+#
+# BETTER_AUTH_URL y NEXT_PUBLIC_APP_URL deben apuntar ambas al dominio real que
+# sirve Traefik, o el login falla por origen no confiable.
+# ---------------------------------------------------------------------------
+
 # NEXT_PUBLIC_* vars get inlined into the client bundle at build time.
 # Dokploy must pass these as Build Args (dummy defaults let image build
 # even if a value is absent, but the real value must be provided).
@@ -69,6 +84,12 @@ ENV HOSTNAME=0.0.0.0
 RUN addgroup --system --gid 1001 nodejs \
     && adduser --system --uid 1001 nextjs
 
+# `next start` lee next.config.ts del disco en runtime (el modo standalone es el
+# único que usa .next/required-server-files.json). Sin este archivo en la imagen,
+# Next arranca con TODOS los defaults en silencio: bodySizeLimit vuelve a 1 MB
+# —lo que rompía la subida de fotos en inspecciones— y images.remotePatterns
+# queda vacío, así que el optimizador rechaza las imágenes de R2 con un 400.
+COPY --from=builder --chown=nextjs:nodejs /app/next.config.ts ./next.config.ts
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next ./.next
 COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
@@ -81,4 +102,16 @@ USER nextjs
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node node_modules/next/dist/bin/next start"]
+# El stage `deps` corre `npm ci --ignore-scripts`, así que `postinstall` NUNCA se
+# ejecuta en la imagen: el esquema y los datos de RBAC se ponen al día acá, al
+# arrancar el contenedor.
+#
+# `migrate deploy` trae el esquema; `sync-permissions` trae las filas de permisos,
+# que son datos y por lo tanto ninguna migración las incluye. Sin ese segundo paso
+# un permiso nuevo queda desplegado pero inexistente en la base, y la feature que
+# lo usa es invisible incluso para un administrador.
+#
+# Ambos comandos usan devDependencies (`prisma`, `tsx`) presentes en la imagen
+# porque `npm ci` no poda las de desarrollo. No agregar `--omit=dev` sin mover
+# esos dos paquetes a `dependencies`.
+CMD ["sh", "-c", "npx prisma migrate deploy && npx tsx prisma/sync-permissions.ts && node node_modules/next/dist/bin/next start"]

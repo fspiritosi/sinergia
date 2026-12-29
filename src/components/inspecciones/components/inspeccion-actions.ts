@@ -1,5 +1,6 @@
 "use server";
 
+import { z } from "zod";
 import prisma from "@/lib/db";
 import { revalidatePath } from "next/cache";
 import { requirePermission } from "@/lib/rbac/require";
@@ -7,7 +8,52 @@ import { PERMISSIONS, ROLES } from "@/lib/rbac/permissions";
 import { dbLogger } from "@/lib/logger";
 import { uploadFileToR2, deleteFileFromR2 } from "@/lib/r2-upload";
 import { parseDateOnlyToLocalNoon } from "@/lib/dates";
-import { assertInspeccionEliminable } from "./inspeccion-guards";
+import {
+  assertInspeccionEliminable,
+  assertInspeccionEditable,
+  isInspeccionFinalizada,
+} from "./inspeccion-guards";
+
+type EdicionContext = {
+  userId: string;
+  eraFinalizada: boolean;
+};
+
+/**
+ * Valida que el usuario pueda modificar la inspección: siempre necesita
+ * `inspecciones:update`, y si la inspección ya está finalizada necesita además
+ * `inspecciones:edit-finalizada`.
+ */
+async function assertPuedeEditarInspeccion(formularioId: string): Promise<EdicionContext> {
+  const user = await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+
+  const inspeccion = await prisma.inspeccionFormulario.findUnique({
+    where: { id: formularioId },
+    select: { estado: true },
+  });
+
+  if (!inspeccion) throw new Error("Inspección no encontrada");
+
+  const canEditFinalizada = user.role.permissions.some(
+    (rp) => rp.permission.code === PERMISSIONS.INSPECCIONES_EDIT_FINALIZADA
+  );
+
+  assertInspeccionEditable(inspeccion, { canEditFinalizada });
+
+  return { userId: user.id, eraFinalizada: isInspeccionFinalizada(inspeccion) };
+}
+
+/** Deja registro de quién y cuándo modificó una inspección ya finalizada. */
+async function registrarEdicionFinalizada(formularioId: string, ctx: EdicionContext) {
+  if (!ctx.eraFinalizada) return;
+
+  await prisma.inspeccionFormulario.update({
+    where: { id: formularioId },
+    data: { editadoPorId: ctx.userId, ultimaEdicionAt: new Date() },
+  });
+
+  dbLogger.info({ formularioId, userId: ctx.userId }, "Inspección finalizada editada");
+}
 
 export async function crearInspeccion(data: {
   clienteId: string;
@@ -43,7 +89,7 @@ export async function crearInspeccion(data: {
 }
 
 export async function actualizarFechaInspeccion(formularioId: string, fecha: string | null) {
-  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+  const ctx = await assertPuedeEditarInspeccion(formularioId);
 
   try {
     await prisma.inspeccionFormulario.update({
@@ -52,6 +98,8 @@ export async function actualizarFechaInspeccion(formularioId: string, fecha: str
         fechaInspeccion: fecha ? parseDateOnlyToLocalNoon(fecha) : null,
       },
     });
+
+    await registrarEdicionFinalizada(formularioId, ctx);
 
     revalidatePath("/dashboard/inspecciones");
     revalidatePath(`/dashboard/inspecciones/${formularioId}`);
@@ -69,7 +117,7 @@ export async function guardarRespuesta(data: {
   observaciones?: string | null;
   accionIds?: string[];
 }) {
-  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+  const ctx = await assertPuedeEditarInspeccion(data.formularioId);
 
   try {
     const respuesta = await prisma.inspeccionRespuesta.upsert({
@@ -112,6 +160,8 @@ export async function guardarRespuesta(data: {
       data: { updatedAt: new Date() },
     });
 
+    await registrarEdicionFinalizada(data.formularioId, ctx);
+
     return { success: true };
   } catch (error) {
     dbLogger.error({ error, data }, "Error al guardar respuesta");
@@ -140,19 +190,25 @@ export async function finalizarInspeccion(formularioId: string) {
 const MAX_IMAGENES_POR_RESPUESTA = 3;
 const MAX_FILE_SIZE_MB = 15;
 
-export async function uploadImagenRespuesta(formData: FormData) {
-  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+const uuidSchema = z.string().uuid();
 
+export async function uploadImagenRespuesta(formData: FormData) {
   const formularioId = formData.get("formularioId") as string;
   const preguntaId = formData.get("preguntaId") as string;
   const file = formData.get("file") as File | null;
+  const imagenId = uuidSchema.safeParse(formData.get("imagenId"));
 
-  if (!formularioId || !preguntaId || !file) {
+  if (!formularioId || !preguntaId || !file || !imagenId.success) {
     throw new Error("Faltan datos para subir la imagen");
   }
 
+  const ctx = await assertPuedeEditarInspeccion(formularioId);
+
   if (file.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
-    throw new Error(`La imagen supera el tamaño máximo de ${MAX_FILE_SIZE_MB} MB`);
+    return {
+      success: false as const,
+      error: `La imagen supera el tamaño máximo de ${MAX_FILE_SIZE_MB} MB`,
+    };
   }
 
   try {
@@ -170,25 +226,39 @@ export async function uploadImagenRespuesta(formData: FormData) {
       include: { imagenes: true },
     });
 
-    if (respuesta.imagenes.length >= MAX_IMAGENES_POR_RESPUESTA) {
-      throw new Error(`Máximo ${MAX_IMAGENES_POR_RESPUESTA} imágenes por respuesta`);
+    // Reintento de una subida que ya se había guardado: no se guarda de nuevo.
+    const yaGuardada = respuesta.imagenes.find((img) => img.id === imagenId.data);
+    if (yaGuardada) {
+      return { success: true as const, id: yaGuardada.id, r2Key: yaGuardada.r2Key };
     }
 
-    const orden = respuesta.imagenes.length + 1;
+    if (respuesta.imagenes.length >= MAX_IMAGENES_POR_RESPUESTA) {
+      return {
+        success: false as const,
+        error: `Esta pregunta ya tiene ${MAX_IMAGENES_POR_RESPUESTA} fotos. Eliminá una para subir otra.`,
+      };
+    }
+
+    const orden = Math.max(0, ...respuesta.imagenes.map((img) => img.orden)) + 1;
     const ext = file.name.split(".").pop() ?? "jpg";
-    const key = `inspecciones/${formularioId}/${preguntaId}/${orden}.${ext}`;
+    // La key lleva el id de la imagen: numerarla por posición hacía que, tras
+    // borrar una foto, la siguiente pisara el archivo de otra.
+    const key = `inspecciones/${formularioId}/${preguntaId}/${imagenId.data}.${ext}`;
 
     await uploadFileToR2(file, key);
 
     const imagen = await prisma.inspeccionRespuestaImagen.create({
       data: {
+        id: imagenId.data,
         respuestaId: respuesta.id,
         r2Key: key,
         orden,
       },
     });
 
-    return { success: true, id: imagen.id, r2Key: key };
+    await registrarEdicionFinalizada(formularioId, ctx);
+
+    return { success: true as const, id: imagen.id, r2Key: key };
   } catch (error) {
     dbLogger.error({ error, formularioId, preguntaId }, "Error al subir imagen");
     throw error;
@@ -198,18 +268,31 @@ export async function uploadImagenRespuesta(formData: FormData) {
 export async function deleteImagenRespuesta(imagenId: string) {
   await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
 
+  const imagen = await prisma.inspeccionRespuestaImagen.findUnique({
+    where: { id: imagenId },
+    include: { respuesta: { select: { formularioId: true } } },
+  });
+
+  // Ya la borró otra pestaña u otro usuario: el resultado es el buscado.
+  if (!imagen) return { success: true };
+
+  const formularioId = imagen.respuesta.formularioId;
+  const ctx = await assertPuedeEditarInspeccion(formularioId);
+
   try {
-    const imagen = await prisma.inspeccionRespuestaImagen.findUnique({
-      where: { id: imagenId },
+    await prisma.inspeccionRespuestaImagen.deleteMany({ where: { id: imagenId } });
+
+    // Hay fotos viejas que comparten archivo: se borra recién con la última.
+    const enUso = await prisma.inspeccionRespuestaImagen.count({
+      where: { r2Key: imagen.r2Key },
     });
+    if (enUso === 0) {
+      await deleteFileFromR2(imagen.r2Key).catch((error) => {
+        dbLogger.warn({ error, r2Key: imagen.r2Key }, "No se pudo borrar el archivo de la imagen");
+      });
+    }
 
-    if (!imagen) throw new Error("Imagen no encontrada");
-
-    await deleteFileFromR2(imagen.r2Key);
-
-    await prisma.inspeccionRespuestaImagen.delete({
-      where: { id: imagenId },
-    });
+    await registrarEdicionFinalizada(formularioId, ctx);
 
     return { success: true };
   } catch (error) {
@@ -221,14 +304,14 @@ export async function deleteImagenRespuesta(imagenId: string) {
 const MAX_FIRMA_SIZE_MB = 5;
 
 export async function uploadFirmaInspeccion(formData: FormData) {
-  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
-
   const formularioId = formData.get("formularioId") as string;
   const file = formData.get("file") as File | null;
 
   if (!formularioId || !file) {
     throw new Error("Faltan datos para subir la firma");
   }
+
+  const ctx = await assertPuedeEditarInspeccion(formularioId);
 
   if (file.size > MAX_FIRMA_SIZE_MB * 1024 * 1024) {
     throw new Error(`La firma supera el tamaño máximo de ${MAX_FIRMA_SIZE_MB} MB`);
@@ -245,6 +328,8 @@ export async function uploadFirmaInspeccion(formData: FormData) {
       data: { firmaR2Key: key },
     });
 
+    await registrarEdicionFinalizada(formularioId, ctx);
+
     revalidatePath(`/dashboard/inspecciones/${formularioId}`);
     return { success: true, r2Key: key };
   } catch (error) {
@@ -254,7 +339,7 @@ export async function uploadFirmaInspeccion(formData: FormData) {
 }
 
 export async function deleteFirmaInspeccion(formularioId: string) {
-  await requirePermission(PERMISSIONS.INSPECCIONES_UPDATE);
+  const ctx = await assertPuedeEditarInspeccion(formularioId);
 
   try {
     const inspeccion = await prisma.inspeccionFormulario.findUnique({
@@ -272,6 +357,8 @@ export async function deleteFirmaInspeccion(formularioId: string) {
       where: { id: formularioId },
       data: { firmaR2Key: null },
     });
+
+    await registrarEdicionFinalizada(formularioId, ctx);
 
     revalidatePath(`/dashboard/inspecciones/${formularioId}`);
     return { success: true };

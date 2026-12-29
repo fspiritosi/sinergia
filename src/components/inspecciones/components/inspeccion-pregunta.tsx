@@ -79,15 +79,18 @@ export function InspeccionPregunta({
   const valor = existing?.valor ?? null;
   const accionIds = useMemo(() => existing?.accionIds ?? [], [existing?.accionIds]);
 
-  // Observaciones uses local state for typing, synced from parent on key change
-  const [localObservaciones, setLocalObservaciones] = useState(existing?.observaciones ?? "");
-  const [obsKey, setObsKey] = useState(pregunta.id);
-  if (obsKey !== pregunta.id) {
-    setObsKey(pregunta.id);
-    setLocalObservaciones(existing?.observaciones ?? "");
+  // Observaciones uses local state for typing, synced whenever the parent's value
+  // changes. The form mounts the questions with an empty map and fills it from the
+  // server afterwards, so syncing only on mount would show (and re-save) "".
+  const parentObservaciones = existing?.observaciones ?? "";
+  const [localObservaciones, setLocalObservaciones] = useState(parentObservaciones);
+  const [syncedObservaciones, setSyncedObservaciones] = useState(parentObservaciones);
+  const [obsOpen, setObsOpen] = useState(parentObservaciones !== "");
+  if (syncedObservaciones !== parentObservaciones) {
+    setSyncedObservaciones(parentObservaciones);
+    setLocalObservaciones(parentObservaciones);
+    if (parentObservaciones !== "") setObsOpen(true);
   }
-
-  const [obsOpen, setObsOpen] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -103,25 +106,28 @@ export function InspeccionPregunta({
 
   const [preparing, setPreparing] = useState(false);
 
+  // Los errores los muestra el handler global de mutaciones (app/providers.tsx).
   const uploadMutation = useMutation({
-    mutationFn: (formData: FormData) => uploadImagenRespuesta(formData),
+    mutationFn: (formData: FormData) =>
+      uploadImagenRespuesta(formData).catch(() => {
+        throw new Error("No se pudo subir la foto. Probá de nuevo.");
+      }),
     onSuccess: (data) => {
-      if (data?.id && data?.r2Key) {
+      if (data.success) {
         onImageUploaded(pregunta.id, { id: data.id, r2Key: data.r2Key });
+      } else {
+        toast.error(data.error);
       }
-    },
-    onError: () => {
-      toast.error("Error al subir la imagen");
     },
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (imagenId: string) => deleteImagenRespuesta(imagenId),
+    mutationFn: (imagenId: string) =>
+      deleteImagenRespuesta(imagenId).catch(() => {
+        throw new Error("No se pudo eliminar la foto. Probá de nuevo.");
+      }),
     onSuccess: (_data, imagenId) => {
       onImageDeleted(pregunta.id, imagenId);
-    },
-    onError: () => {
-      toast.error("Error al eliminar la imagen");
     },
   });
 
@@ -147,6 +153,8 @@ export function InspeccionPregunta({
       const formData = new FormData();
       formData.set("formularioId", formularioId);
       formData.set("preguntaId", pregunta.id);
+      // Identifica esta foto: si la subida se reintenta, no se guarda dos veces.
+      formData.set("imagenId", crypto.randomUUID());
       formData.set("file", toUpload);
       uploadMutation.mutate(formData);
     },
@@ -274,7 +282,8 @@ export function InspeccionPregunta({
                       type="button"
                       onClick={() => deleteMutation.mutate(img.id)}
                       disabled={deleteMutation.isPending}
-                      className="absolute -right-1 -top-1 rounded-full bg-destructive p-0.5 text-white opacity-0 transition-opacity group-hover:opacity-100"
+                      aria-label={`Eliminar foto ${idx + 1}`}
+                      className="absolute -right-1 -top-1 rounded-full bg-destructive p-0.5 text-white opacity-0 transition-opacity focus-visible:opacity-100 group-hover:opacity-100 pointer-coarse:-right-2 pointer-coarse:-top-2 pointer-coarse:p-1.5 pointer-coarse:opacity-100"
                     >
                       <X className="h-3 w-3" />
                     </button>
